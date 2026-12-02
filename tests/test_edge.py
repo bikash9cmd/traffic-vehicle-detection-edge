@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -112,3 +113,39 @@ def test_quality_flags_on_real_like_images():
     assert quality.flags(textured) == set()
     assert "dark" in quality.flags(Image.new("RGB", (320, 240), (10, 10, 10)))
     assert "blurry" in quality.flags(Image.new("RGB", (320, 240), (128, 128, 128)))
+
+
+def test_clock_stepping_back_never_rewrites_a_closed_interval(tmp_path):
+    box = make_box(tmp_path)
+    frame = Image.new("RGB", (640, 480))
+    t = datetime(2026, 10, 1, 8, 0, 0)
+    closed = []
+    n = int(15.1 * 60 / 0.5)  # just past 08:15
+    for i in range(n):
+        closed += box.process(frame, t + timedelta(seconds=0.5 * i))
+    first = closed[0]
+    assert first["interval_start"] == "2026-10-01T08:00:00"
+    # NTP steps the clock back 30 s, across the 08:15 boundary
+    back = t + timedelta(seconds=0.5 * (n - 1)) - timedelta(seconds=30)
+    for k in range(120):
+        closed += box.process(frame, back + timedelta(seconds=0.5 * k))
+    assert [r["interval_start"] for r in closed] == ["2026-10-01T08:00:00"]  # 08:00 is not closed a second time
+    assert box.frames_skipped_clock > 0
+    pending = [p.name for p in box.outbox.pending()]
+    assert pending == ["maitighar_from_thapathali_2026-10-01T080000.json"]
+    assert json.loads(box.outbox.pending()[0].read_text()) == first
+
+
+def test_clock_stepping_back_within_an_interval_adds_no_negative_time(tmp_path):
+    box = make_box(tmp_path)
+    frame = Image.new("RGB", (640, 480))
+    t = datetime(2026, 10, 1, 8, 0, 0)
+    for i in range(1200):  # 08:00:00 to 08:09:59.5
+        box.process(frame, t + timedelta(seconds=0.5 * i))
+    back = datetime(2026, 10, 1, 8, 9, 0)  # step back 59.5 s, same interval
+    for k in range(10):
+        box.process(frame, back + timedelta(seconds=0.5 * k))
+    rec = box.process(frame, datetime(2026, 10, 1, 8, 15, 0))[0]
+    # 9 min 59.5 s before the step, 4.5 s after it, and the step itself adds nothing (before the fix: 9 min 5.5 s)
+    assert abs(rec["minutes_observed"] - (599.5 + 4.5) / 60) < 0.01
+    assert box.frames_skipped_clock == 0
