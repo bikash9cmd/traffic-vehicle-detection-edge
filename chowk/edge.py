@@ -12,11 +12,15 @@ The parts that matter when things break:
   * review queue: low-confidence crops are kept (a few per interval) for labelling.
   * image_quality: the share of checked frames that were dark, low-contrast, blurry or compressed,
     so a dirty lens or dusk shows up in the data instead of as silently wrong counts.
+  * clock steps backwards (NTP correcting a box with no RTC battery): frames that fall in an interval
+    earlier than the one being counted are skipped, so a closed record is never reopened and
+    overwritten with a few seconds of data. Negative gaps never count as observed time.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -26,6 +30,8 @@ import numpy as np
 
 from chowk import config, model, quality
 from chowk.counting import CountLine, LineCounter, aggregate, interval_start
+
+log = logging.getLogger(__name__)
 
 # A gap between frames longer than this counts as "not observing" (normal spacing is 0.2-0.5 s).
 MAX_FRAME_GAP = timedelta(seconds=5)
@@ -81,6 +87,8 @@ class CameraBox:
     _frames: int = field(default=0, init=False)
     _checked: int = field(default=0, init=False)
     _flagged: dict[str, int] = field(default_factory=dict, init=False)
+    # Frames skipped because the clock stepped back into an interval that was already closed.
+    frames_skipped_clock: int = field(default=0, init=False)
 
     def __post_init__(self):
         self.counter = LineCounter(self.lines)
@@ -91,12 +99,20 @@ class CameraBox:
         start = interval_start(ts)
         if self._interval is None:
             self._interval = start
+        elif start < self._interval:
+            # The clock stepped back past a boundary. Counting this frame would reopen an interval
+            # whose record is already in the outbox (or stored), and overwrite it with a few seconds of data.
+            if self.frames_skipped_clock == 0:
+                log.warning("clock moved back from %s to %s; skipping frames until it reaches %s",
+                            self._last_frame, ts, self._interval)
+            self.frames_skipped_clock += 1
+            return []
         elif start != self._interval:
             closed = self.close_interval()
             self._interval = start
         if self._last_frame is not None:
             gap = ts - self._last_frame
-            if gap <= MAX_FRAME_GAP:
+            if timedelta(0) < gap <= MAX_FRAME_GAP:  # a backwards step within the interval adds nothing
                 self._observed += gap
         self._last_frame = ts
         self._frames += 1
